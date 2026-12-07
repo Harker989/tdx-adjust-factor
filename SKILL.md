@@ -2,6 +2,11 @@
 name: tdx-adjust-factor
 description: 为本地通达信(TDX) A股 .day 日线数据计算前复权(forward-adjusted)与后复权(backward-adjusted)价格。复权因子由本地 gbbq 权息文件自算，零外部依赖、可离线复现。采用仿射法（Q = mul×P + add），与通达信官方前复权逐日对齐。用于量化回测的跨除权日价格连续性、K线复权、技术指标计算；当用户提到复权、前复权、后复权、adj_factor、TDX 数据复权、除权缺口、分红送转价格跳空时触发本 Skill。
 version: 3.0.0
+display_name: 通达信复权因子
+display_name_en: TDX Adjust Factor
+description_zh: 为本地通达信 A 股 .day 日线计算前复权与后复权价格，复权因子由本地 gbbq 权息文件自算，零外网依赖、可离线复现，采用仿射法与通达信官方前复权逐日对齐。
+description_en: Compute forward- and backward-adjusted prices for local Tongdaxin (TDX) A-share daily bars. Factors are derived locally from the gbbq dividend/split file with no network dependency; an affine model matches official TDX forward-adjusted prices day by day.
+author: Harker989
 agent_created: true
 ---
 
