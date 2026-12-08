@@ -6,10 +6,17 @@ TDX A股本地日线 — 前复权 / 后复权计算工具
 全部因子由本地 gbbq 权息文件自算：无需联网、无需账号、无外部数据接口。
 adjust / info / verify / check 仅依赖标准库；build-local 需要 pytdx。
 
-复权公式（默认仿射法，与通达信官方前复权逐日对齐）：
-  仿射：Q = aff_mul × P + aff_add ；再按基准日整体缩放 scale = P_b / (aff_mul_b×P_b + aff_add_b)
+复权公式（两套口径并存，用 --algo 切换）：
+  【affine · 默认】Q = (aff_mul × P + aff_add) × scale
+        scale = P_b / (aff_mul_b × P_b + aff_add_b)，与通达信官方前复权逐日对齐
+  【ratio · 备选】Q = P × factor_d / factor_b
+        factor 为累计比例乘子（首日归一 1.0），口径等同 Tushare adj_factor 一类外部因子
   base_qfq 默认 = 行情末日，base_hfq 默认 = 行情首日
   volume / amount 不复权（与通达信官方一致）
+
+两法差异的原因：现金分红是固定金额，仿射法的 add 项能精确承载「减 D」这一截距；
+比例法把 D 折成比例，因子随历史价格水平漂移，高分红/低价股会系统性偏离官方价。
+默认用 affine；只有需要与外部比例类因子对齐时才用 ratio。
 
 路径配置：命令行参数 > 环境变量 TDX_ROOT / TDX_GBBQ / TDX_ADJ_CACHE_DB > 自动探测。
 使用示例见 SKILL.md；完整原理见 references/adj_factor_principles.md。
@@ -151,44 +158,33 @@ def writable_db(path: str) -> str:
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """因子表：仅存仿射参数（Q = aff_mul × P + aff_add）。
+    """因子表：同时容纳仿射参数与比例因子。
 
-    旧版表含 adj_factor（比例因子）列，检测到后自动迁移为纯仿射表。
+    列语义
+      aff_mul / aff_add : 仿射参数，Q = aff_mul × P + aff_add（默认口径）
+      adj_factor        : 累计比例乘子，首日归一 1.0（备选口径，可用 --algo ratio）
+    两列由同一份 gbbq 事件与同一份 .day 收盘算出，可互相审计。
+
+    兼容处理：旧库缺列时用 ALTER TABLE ADD COLUMN 就地补列（SQLite 只改元数据，
+    1500 万行也是秒级，不重建、不丢数据）。补列后该列为 NULL，表示
+    「旧库未按新口径计算」，需重跑 build-local 才会有值。
     """
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(local_adj_factors)")}
-    if cols and "adj_factor" in cols:
-        # 迁移：重建纯仿射表，仅保留仿射列
-        conn.execute("ALTER TABLE local_adj_factors RENAME TO _old_adj_factors")
-        conn.execute("""
-            CREATE TABLE local_adj_factors (
-                ts_code TEXT NOT NULL,
-                trade_date TEXT NOT NULL,
-                aff_mul REAL NOT NULL,
-                aff_add REAL NOT NULL,
-                source TEXT NOT NULL DEFAULT 'gbbq',
-                PRIMARY KEY (ts_code, trade_date)
-            )
-        """)
-        conn.execute("""
-            INSERT OR REPLACE INTO local_adj_factors
-                (ts_code, trade_date, aff_mul, aff_add, source)
-            SELECT ts_code, trade_date, aff_mul, aff_add, source
-            FROM _old_adj_factors WHERE aff_mul IS NOT NULL AND aff_add IS NOT NULL
-        """)
-        conn.execute("DROP TABLE _old_adj_factors")
-        conn.commit()
-        print("[MIGRATE] 因子表已去除 adj_factor 列，仅保留仿射参数")
-
     conn.execute("""
         CREATE TABLE IF NOT EXISTS local_adj_factors (
             ts_code TEXT NOT NULL,
             trade_date TEXT NOT NULL,
-            aff_mul REAL NOT NULL,
-            aff_add REAL NOT NULL,
+            aff_mul REAL,
+            aff_add REAL,
+            adj_factor REAL,
             source TEXT NOT NULL DEFAULT 'gbbq',
             PRIMARY KEY (ts_code, trade_date)
         )
     """)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(local_adj_factors)")}
+    for name in ("aff_mul", "aff_add", "adj_factor"):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE local_adj_factors ADD COLUMN {name} REAL")
+            print(f"[SCHEMA] 已补列 {name}（旧记录该列为 NULL，重跑 build-local 填充）")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_local_adj_code ON local_adj_factors(ts_code)")
     conn.commit()
 
@@ -237,22 +233,30 @@ def read_tdx_day(path) -> list[dict]:
 # 因子读取与复权计算
 # ================================================================
 def load_factor_series(conn: sqlite3.Connection, ts_code: str):
-    """读取本地仿射因子序列（主键格式 600000.SH）。
+    """读取本地因子序列（主键格式 600000.SH）。
 
-    返回 (dates, muls, adds)，满足复权价 Q = mul × P + add。
+    返回 (dates, muls, adds, ratios)：
+      muls/adds → 复权价 Q = mul × P + add（仿射，默认口径）
+      ratios    → 累计比例乘子，Q = P × ratio_d / ratio_b（备选口径）
+    ratios 为 None 表示旧库未按新口径计算（v3.0.0 库该列不存在或为空）。
+    比例因子做前向填充：除权只发生在事件日，日间不变。
     """
     rows = conn.execute(
-        "SELECT trade_date, aff_mul, aff_add FROM local_adj_factors "
+        "SELECT trade_date, aff_mul, aff_add, adj_factor FROM local_adj_factors "
         "WHERE ts_code=? ORDER BY trade_date",
         (ts_code,),
     ).fetchall()
-    dates, muls, adds = [], [], []
-    for trade_date, m, a in rows:
+    dates, muls, adds, ratios = [], [], [], []
+    last_ratio = None
+    for trade_date, m, a, r in rows:
         d = str(trade_date)
         dates.append(f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 and d.isdigit() else d)
-        muls.append(float(m))
-        adds.append(float(a))
-    return dates, muls, adds
+        muls.append(float(m) if m is not None else None)
+        adds.append(float(a) if a is not None else None)
+        if r is not None:
+            last_ratio = float(r)
+        ratios.append(last_ratio)
+    return dates, muls, adds, ratios
 
 
 def resolve_affine_base(dates, muls, adds, records, mode, as_of=None, base_date=None):
@@ -297,26 +301,74 @@ def resolve_affine_base(dates, muls, adds, records, mode, as_of=None, base_date=
     return scale, ref, p_b, warnings
 
 
-def apply_adjustment(records, dates, muls, adds, mode, as_of=None, base_date=None, precision=4):
+def resolve_ratio_base(dates, ratios, records, mode, as_of=None, base_date=None):
+    """比例法基准：返回 (factor_base, 实际基准日, 基准价, 警告列表)
+
+    Q_i = P_i × factor_i / factor_base；factor_base 取基准日当天的累计乘子。
+    """
+    warnings = []
+    if not dates or not ratios or not records:
+        return None, None, None, warnings
+    if all(r is None for r in ratios):
+        warnings.append("比例因子列为空（该库由不含比例口径的版本建立），请重跑 build-local")
+        return None, None, None, warnings
+    data_start = records[0]["date"]
+    data_end = records[-1]["date"]
+    ref = (as_of or data_end) if mode == "qfq" else (base_date or data_start)
+    idx = bisect.bisect_right(dates, ref) - 1
+    if idx < 0:
+        warnings.append(f"基准日 {ref} 早于因子起始日，退用最早因子 {dates[0]}")
+        idx = 0
+        ref = dates[0]
+    f_b = ratios[idx]
+    if f_b is None or f_b <= 0:
+        warnings.append(f"基准日 {ref} 比例因子无效（{f_b}），无法归一化")
+        return None, None, None, warnings
+    p_b = None
+    for r in reversed(records):
+        if r["date"] <= ref:
+            p_b = r["close"]
+            break
+    if not p_b:
+        p_b = records[-1]["close"]
+        ref = records[-1]["date"]
+    if mode == "qfq" and as_of and as_of < dates[-1]:
+        warnings.append(f"前复权基准 {ref} 早于因子末日 {dates[-1]}，属定点复权口径")
+    return f_b, ref, p_b, warnings
+
+
+def _audit_fields(item, mul_i, add_i, ratio_i):
+    """写入溯源列（两种口径都尽量带上，便于互相审计）"""
+    item["aff_mul"] = round(mul_i, 8) if mul_i is not None else None
+    item["aff_add"] = round(add_i, 6) if add_i is not None else None
+    item["adj_factor"] = round(ratio_i, 8) if ratio_i is not None else None
+
+
+def _fallback(records, mode, algo, warnings):
+    out = []
+    for r in records:
+        item = dict(r)
+        for key in PRICE_KEYS:
+            item["raw_" + key] = r[key]
+        item["status"] = "NO_FACTOR" if algo == "affine" else "NO_RATIO"
+        item["algo"] = algo
+        out.append(item)
+    return out, {
+        "algo": algo, "mode": mode, "base_date": None, "base_scale": None,
+        "start": records[0]["date"] if records else None,
+        "end": records[-1]["date"] if records else None,
+        "count": len(records),
+    }, warnings + ["无有效因子，输出为原始价格（不是有效复权结果）"]
+
+
+def apply_affine(records, factors, mode, as_of=None, base_date=None, precision=4):
     """仿射法复权：Q = (mul × P + add) × scale；volume/amount 不缩放（与通达信官方一致）"""
+    dates, muls, adds, ratios = factors
     scale, base_date_actual, base_price, warnings = resolve_affine_base(
         dates, muls, adds, records, mode, as_of, base_date
     )
     if scale is None or not records:
-        fallback = []
-        for r in records:
-            item = dict(r)
-            for key in PRICE_KEYS:
-                item["raw_" + key] = r[key]
-            item["status"] = "NO_AFFINE"
-            fallback.append(item)
-        return fallback, {
-            "mode": mode, "base_date": None, "base_scale": None,
-            "factor_last": dates[-1] if dates else None,
-            "start": records[0]["date"] if records else None,
-            "end": records[-1]["date"] if records else None,
-            "count": len(records),
-        }, warnings + ["无有效仿射参数，输出为原始价格（不是有效复权结果）"]
+        return _fallback(records, mode, "affine", warnings)
 
     out = []
     nonpositive = 0
@@ -337,9 +389,10 @@ def apply_adjustment(records, dates, muls, adds, mode, as_of=None, base_date=Non
             if q <= 0:
                 nonpositive += 1
             item[key] = round(q, precision)
-        item["aff_mul"] = round(mul_i, 8)
-        item["aff_add"] = round(add_i, 6)
+        _audit_fields(item, mul_i, add_i, ratios[idx] if ratios else None)
         item["aff_scale"] = round(scale, 8)
+        item["ratio_scale"] = None
+        item["algo"] = "affine"
         item["status"] = "OK"
         out.append(item)
     if missing_before:
@@ -350,6 +403,7 @@ def apply_adjustment(records, dates, muls, adds, mode, as_of=None, base_date=Non
         )
 
     meta = {
+        "algo": "affine",
         "mode": mode,
         "base_date": base_date_actual,
         "base_price": round(base_price, 4) if base_price else None,
@@ -360,6 +414,71 @@ def apply_adjustment(records, dates, muls, adds, mode, as_of=None, base_date=Non
         "count": len(records),
     }
     return out, meta, warnings
+
+
+def apply_ratio(records, factors, mode, as_of=None, base_date=None, precision=4):
+    """比例因子法复权：Q = P × factor_d / factor_base。
+
+    与仿射法的差别：纯乘性、无截距，早期不会出现负价；
+    但把固定金额派息折成比例，高分红/低价股会系统性偏离通达信官方价。
+    """
+    dates, muls, adds, ratios = factors
+    f_base, base_date_actual, base_price, warnings = resolve_ratio_base(
+        dates, ratios, records, mode, as_of, base_date
+    )
+    if f_base is None or not records:
+        return _fallback(records, mode, "ratio", warnings)
+
+    out = []
+    missing_before = 0
+    missing_factor = 0
+    for r in records:
+        item = dict(r)
+        for key in PRICE_KEYS:
+            item["raw_" + key] = r[key]
+        idx = bisect.bisect_right(dates, r["date"]) - 1
+        if idx < 0:
+            missing_before += 1
+            idx = 0
+        f_i = ratios[idx]
+        if f_i is None:
+            missing_factor += 1
+            f_i = 1.0
+        k = f_i / f_base
+        for key in PRICE_KEYS:
+            item[key] = round(r[key] * k, precision)
+        _audit_fields(item, muls[idx] if muls else None,
+                      adds[idx] if adds else None, f_i)
+        item["aff_scale"] = None
+        item["ratio_scale"] = round(k, 8)
+        item["algo"] = "ratio"
+        item["status"] = "OK"
+        out.append(item)
+    if missing_before:
+        warnings.append(f"{missing_before} 条记录早于因子起始日，按最早因子近似（上市初价格可能失真）")
+    if missing_factor:
+        warnings.append(f"{missing_factor} 条记录比例因子为空，已按 1.0 处理（结果不可信）")
+
+    meta = {
+        "algo": "ratio",
+        "mode": mode,
+        "base_date": base_date_actual,
+        "base_price": round(base_price, 4) if base_price else None,
+        "base_scale": round(f_base, 8),
+        "factor_last": dates[-1] if dates else None,
+        "start": records[0]["date"],
+        "end": records[-1]["date"],
+        "count": len(records),
+    }
+    return out, meta, warnings
+
+
+def apply_adjustment(records, factors, algo="affine", mode="qfq",
+                     as_of=None, base_date=None, precision=4):
+    """口径分发：algo=affine（默认）→ 仿射；algo=ratio → 比例因子"""
+    if algo == "ratio":
+        return apply_ratio(records, factors, mode, as_of, base_date, precision)
+    return apply_affine(records, factors, mode, as_of, base_date, precision)
 
 
 def check_factor_freshness(records, dates, meta, warnings):
@@ -380,7 +499,9 @@ def check_factor_freshness(records, dates, meta, warnings):
 # ================================================================
 CSV_FIELDS = [
     "date", "open", "high", "low", "close", "volume", "amount",
-    "status", "aff_mul", "aff_add", "aff_scale",
+    "status", "algo",
+    "aff_mul", "aff_add", "aff_scale",
+    "adj_factor", "ratio_scale",
     "raw_open", "raw_high", "raw_low", "raw_close",
 ]
 
@@ -422,6 +543,14 @@ def cmd_info(args):
     n_local = conn.execute("SELECT COUNT(*) FROM local_adj_factors").fetchone()[0]
     n_local_codes = conn.execute("SELECT COUNT(DISTINCT ts_code) FROM local_adj_factors").fetchone()[0]
     print(f"本地gbbq因子: {n_local:,} 行 / {n_local_codes:,} 只")
+    n_ratio = conn.execute(
+        "SELECT COUNT(*) FROM local_adj_factors WHERE adj_factor IS NOT NULL"
+    ).fetchone()[0]
+    if n_ratio == n_local:
+        print(f"双口径完整: 仿射 aff_mul/aff_add 与 比例 adj_factor 均已填充")
+    else:
+        print(f"[注意] 比例因子仅 {n_ratio:,} 行有值（共 {n_local:,} 行）；"
+              f"--algo ratio 需要重跑 build-local 才是完整口径")
     rng = conn.execute("SELECT MIN(trade_date), MAX(trade_date) FROM local_adj_factors").fetchone()
     print(f"因子日期范围: {rng[0]} ~ {rng[1]}")
     if n_local == 0:
@@ -432,15 +561,21 @@ def cmd_info(args):
         if len(code) == 8 and code[:2].lower() in ("sh", "sz", "bj"):
             code, market = code[2:], code[:2].lower()
         ts_code = tdx_to_tscode(code, market)
-        dates, muls, adds = load_factor_series(conn, ts_code)
-        print(f"\n{ts_code}: {len(dates)} 条仿射因子")
+        dates, muls, adds, ratios = load_factor_series(conn, ts_code)
+        print(f"\n{ts_code}: {len(dates)} 条因子（双口径）")
         if dates:
-            print(f"  首日 {dates[0]} mul={muls[0]:.6f} add={adds[0]:.4f} | "
+            print(f"  [仿射] 首日 {dates[0]} mul={muls[0]:.6f} add={adds[0]:.4f} | "
                   f"末日 {dates[-1]} mul={muls[-1]:.6f} add={adds[-1]:.4f}")
-            print(f"  末日应为 mul=1 / add=0（前复权锚点）")
+            print(f"         末日应为 mul=1 / add=0（前复权锚点）")
+            if ratios and ratios[-1] is not None:
+                print(f"  [比例] 首日 factor={ratios[0]:.8f} | 末日 factor={ratios[-1]:.8f}"
+                      f"（首日归一为 1.0）")
+            else:
+                print(f"  [比例] 无值（旧库未重建）")
             if args.tail:
-                for d, m, a in list(zip(dates, muls, adds))[-args.tail:]:
-                    print(f"    {d}  mul={m:.6f} add={a:.4f}")
+                for d, m, a, r in list(zip(dates, muls, adds, ratios))[-args.tail:]:
+                    rs = f"{r:.8f}" if r is not None else "None"
+                    print(f"    {d}  mul={m:.6f} add={a:.4f} factor={rs}")
     conn.close()
     return 0
 
@@ -542,17 +677,18 @@ def process_one(path, code_market, conn, args, output_path, prefix):
         return None, 0, 1
     code, market = code_market
     ts_code = tdx_to_tscode(code, market)
-    dates, muls, adds = load_factor_series(conn, ts_code)
+    factors = load_factor_series(conn, ts_code)
+    algo = getattr(args, "algo", "affine")
 
     modes = ["qfq", "hfq"] if args.mode == "both" else [args.mode]
     results = {}
     all_warnings = []
     for mode in modes:
         adjusted, meta, warnings = apply_adjustment(
-            records, dates, muls, adds, mode,
+            records, factors, algo, mode,
             as_of=args.as_of, base_date=args.base_date, precision=args.precision,
         )
-        check_factor_freshness(records, dates, meta, warnings)
+        check_factor_freshness(records, factors[0], meta, warnings)
         results[mode] = (adjusted, meta)
         all_warnings.extend(warnings)
 
@@ -561,20 +697,22 @@ def process_one(path, code_market, conn, args, output_path, prefix):
 
     written = []
     for mode, (adjusted, meta) in results.items():
+        ext = "day" if args.output_format == "day" else "csv"
+        if args.output and args.mode != "both":
+            out = Path(args.output)
+        else:
+            out = output_path.with_name(f"{prefix}{path.stem}.{algo}.{mode}.{ext}")
         if args.output_format == "day":
-            name = f"{prefix}{path.stem}.{mode}.day" if args.mode == "both" else f"{prefix}{path.stem}.day"
-            out = output_path.with_name(name)
             _, zeros = write_day(adjusted, out)
             if zeros:
                 print(f"  [WARN] {out.name}: {zeros} 个价格取整为0，提高 --precision 或改用 csv")
         else:
-            out = output_path.with_name(f"{prefix}{path.stem}.{mode}.csv") if args.mode == "both" else output_path
             write_csv(adjusted, out)
         written.append((mode, out, meta))
 
     for mode, out, meta in written:
         state = "WARN" if meta.get("base_scale") is None else "OK"
-        print(f"  [{state}] {mode} {ts_code} {meta['start']}~{meta['end']} "
+        print(f"  [{state}] {algo}/{mode} {ts_code} {meta['start']}~{meta['end']} "
               f"基准={meta['base_date']}(scale={meta['base_scale']}) -> {out}")
     return written, skipped, 0
 
@@ -591,18 +729,17 @@ def cmd_adjust(args):
         paths = sorted(args.input.glob(args.pattern))
         if args.limit:
             paths = paths[:args.limit]
-        print(f"[batch] 输入 {args.input} | 匹配 {len(paths)} 个文件 | 模式 {args.mode}")
+        print(f"[batch] 输入 {args.input} | 匹配 {len(paths)} 个文件 | 口径 {args.algo} | 模式 {args.mode}")
         ok_files = skip_files = fail_files = skipped_records = 0
         for path in paths:
             pair = tdx_file_to_code(path)
             if pair is None or is_index(*pair):
                 skip_files += 1
                 continue
-            suffix = ".day" if args.output_format == "day" else f".{args.mode}.csv"
             if args.output_dir:
-                out = Path(args.output_dir) / (path.stem + suffix)
+                out = Path(args.output_dir) / (path.stem + ".csv")
             else:
-                out = Path.cwd() / (path.stem + suffix)
+                out = Path.cwd() / (path.stem + ".csv")
             result, skipped, failed = process_one(path, pair, conn, args, out, prefix)
             skipped_records += skipped
             if failed:
@@ -624,14 +761,13 @@ def cmd_adjust(args):
         print(f"[ERROR] {pair[0]} 是指数，无复权因子；本工具仅处理个股", file=sys.stderr)
         conn.close()
         return 2
-    suffix = ".day" if args.output_format == "day" else f".{args.mode}.csv"
-    if args.output:
+    if args.output and args.mode != "both":
         out = Path(args.output)
     elif args.output_dir:
-        out = Path(args.output_dir) / (path.stem + suffix)
+        out = Path(args.output_dir) / (path.stem + ".csv")
     else:
         # 默认写入当前工作目录，避免污染 TDX 数据源目录
-        out = Path.cwd() / (path.stem + suffix)
+        out = Path.cwd() / (path.stem + ".csv")
     result, skipped, failed = process_one(path, pair, conn, args, out, prefix)
     conn.close()
     print(f"[adjust] 完成 | 无效记录 {skipped} | 耗时 {time.time()-started:.1f}s")
@@ -650,10 +786,12 @@ def cmd_verify(args):
         print("[ERROR] verify 仅支持个股 .day 文件", file=sys.stderr)
         return 2
     raw, skipped = read_tdx_day(path)
-    dates, muls, adds = load_factor_series(conn, tdx_to_tscode(*pair))
-    qfq, qmeta, _ = apply_adjustment(raw, dates, muls, adds, "qfq", precision=args.precision)
-    hfq, hmeta, _ = apply_adjustment(raw, dates, muls, adds, "hfq", precision=args.precision)
+    factors = load_factor_series(conn, tdx_to_tscode(*pair))
+    algo = getattr(args, "algo", "affine")
+    qfq, qmeta, _ = apply_adjustment(raw, factors, algo, "qfq", precision=args.precision)
+    hfq, hmeta, _ = apply_adjustment(raw, factors, algo, "hfq", precision=args.precision)
     conn.close()
+    dates = factors[0]
     if len(dates) < 2:
         print(f"[FAIL] 因子记录仅 {len(dates)} 条，无法形成有效复权序列；先执行 build-local 补全")
         return 1
@@ -673,7 +811,7 @@ def cmd_verify(args):
         checks.append(("基准端因子归一", max(abs(ratio_q - 1), abs(ratio_h - 1)), 0.005))
 
     all_ok = True
-    print(f"[verify] {path.name} | 原始 {len(raw)} 条 | 因子 {len(dates)} 条 | 跳过 {skipped}")
+    print(f"[verify] {path.name} | 口径 {algo} | 原始 {len(raw)} 条 | 因子 {len(dates)} 条 | 跳过 {skipped}")
     for name, diff, tol in checks:
         status = "PASS" if diff <= tol else "FAIL"
         all_ok &= (status == "PASS")
@@ -767,6 +905,7 @@ def build_parser():
   python tdx_adjust.py check --report ./check_report.json
   python tdx_adjust.py adjust --input <TDX_ROOT>/sh/lday/sh600000.day --mode both --output-dir ./out
   python tdx_adjust.py adjust --input <TDX_ROOT>/sh/lday --pattern "sh6*.day" --limit 10 --output-dir ./out
+  python tdx_adjust.py adjust --input <文件.day> --algo ratio --mode qfq --output-dir ./out
   python tdx_adjust.py verify --input <TDX_ROOT>/sh/lday/sh600000.day
 
 路径可通过 --tdx-dir / --gbbq / --cache-db 指定，或设环境变量
@@ -798,7 +937,8 @@ TDX_ROOT / TDX_GBBQ / TDX_ADJ_CACHE_DB；均未提供时按常见安装位置自
     common(p_adj)
     p_adj.add_argument("--input", required=True, type=Path, help=".day 文件或目录")
     p_adj.add_argument("--mode", choices=["qfq", "hfq", "both"], default="qfq")
-
+    p_adj.add_argument("--algo", choices=["affine", "ratio"], default="affine",
+                       help="复权口径：affine=仿射（默认，对齐通达信官方）；ratio=比例因子（对齐外部因子）")
     p_adj.add_argument("--as-of", help="前复权基准日 YYYY-MM-DD（默认行情末日）")
     p_adj.add_argument("--base-date", help="后复权基准日 YYYY-MM-DD（默认行情首日）")
     p_adj.add_argument("--precision", type=int, default=4, help="价格小数位")
@@ -822,6 +962,8 @@ TDX_ROOT / TDX_GBBQ / TDX_ADJ_CACHE_DB；均未提供时按常见安装位置自
     p_ver = sub.add_parser("verify", help="复权结果一致性自检")
     common(p_ver)
     p_ver.add_argument("--input", required=True, type=Path, help="个股 .day 文件")
+    p_ver.add_argument("--algo", choices=["affine", "ratio"], default="affine",
+                       help="复权口径：affine（默认）或 ratio")
     p_ver.add_argument("--precision", type=int, default=4)
 
     p_ver.set_defaults(func=cmd_verify)

@@ -7,16 +7,26 @@
 
 数据来源：通达信 T0002/hq_cache/gbbq（加密权息文件，pytdx.GbbqReader 解密）
 
-因子口径：仿射变换 Q = aff_mul × P + aff_add
+本模块同时产出两套因子，口径互不影响：
+
+【仿射法 · 默认】Q = aff_mul × P + aff_add
   qfq 倒序递推（锚定行情末日 mul=1, add=0），跨过除权事件 e 时（k = 1+S+R）：
       add' = add + mul × (−D + R×K) / k
       mul' = mul / k
   仿射参数只依赖交易日历与除权事件，与价格水平无关；与通达信官方前复权逐日对齐
   （100 只高分红股实测 100/100 误差<1%，601336 归零）。
 
-边界处理：
+【比例因子法 · 备选】factor(d) = ∏ f_i，首日归一为 1.0
+  单次除权倍数 f = P_prev × (1+S+R) / (P_prev − D + R×K)
+  qfq = raw × factor(d) / factor(末日) ；hfq = raw × factor(d) / factor(首日)
+  因子含 P_prev，把「固定金额派息」当比例处理，因子随历史价格水平漂移，
+  高分红/低价股会系统性偏离官方价（实测最坏 >5%）。保留它是为了与
+  Tushare adj_factor 一类「比例口径」外部因子做交叉对照。
+
+边界处理（两法共用）：
   · 事件日 > 行情末日 → 视为未来事件，直接剔除（否则会把未实施的除权施加到最新价）。
-  · 停牌期事件 → 倒序递推天然顺延到复牌前一根 bar，无需额外处理。
+  · 停牌期事件 → 仿射倒序递推天然顺延到复牌前一根 bar；比例法在顺延时把
+    上一事件的理论除权价作为下一事件的 P_prev（见 compute_ratio_series 的 chain_price）。
 
 路径由调用方通过 --gbbq / TDX_GBBQ 提供，或从 TDX 根目录推导；本模块不含硬编码路径。
 """
@@ -119,8 +129,65 @@ def compute_affine_series(bars: dict[str, float], events: list) -> dict[str, tup
     return {dates[i]: (mul[i], add[i]) for i in range(n)}
 
 
+def compute_ratio_series(bars: dict[str, float], events: list) -> dict[str, float]:
+    """
+    比例因子法（累计乘子）：返回 {YYYYMMDD: factor}，首日归一为 1.0。
+
+    单次除权倍数：f = P_prev × (1 + S + R) / (P_prev − D + R × K)
+        P_prev = 除权日前一交易日的不复权收盘价（每股口径的 D/S/R/K）
+    累计：factor(d) = ∏ f_i（所有事件日 <= d）
+    应用：qfq = raw × factor(d) / factor(基准日) ；hfq = raw × factor(d) / factor(首日)
+
+    与仿射法的差别：本式含 P_prev，把「固定金额派息 D」当成比例处理，
+    因此因子随历史价格水平漂移 —— 同一方案在 100 元股与 5 元股上因子不同，
+    高分红/低价股会系统性偏离官方价。保留此口径是为了与外部比例类因子
+    （Tushare adj_factor 等）对照，不作为默认。
+
+    边界处理：
+      · 事件日 > 行情末日 → 未来事件剔除（与仿射法一致）。
+      · 停牌期连续除权 → 同一停牌段内第二个事件的 P_prev 用第一个事件的
+        理论除权价 base/f，而非停牌前收盘价，否则跌幅被重复计入。
+      · 分母 <= 0（累计分红超过股价）→ 跳过该次除权并保持因子不变，
+        避免产生负因子。
+    """
+    if not bars:
+        return {}
+    dates = sorted(bars)
+    last = dates[-1]
+    pending = sorted([e for e in events if e[0] <= last])
+    out = {}
+    sigma = 1.0
+    ei = 0
+    prev_close = None    # 上一交易日原始收盘
+    chain_price = None   # 同一停牌段内的理论除权价
+    for d in dates:
+        while ei < len(pending) and pending[ei][0] <= d:
+            _, D, K, S, R = pending[ei]
+            ei += 1
+            D, S, R = D / 10.0, S / 10.0, R / 10.0
+            base = chain_price if chain_price is not None else prev_close
+            if base is None or base <= 0:
+                continue
+            denom = base - D + R * K
+            if denom <= 0:
+                continue
+            f = base * (1.0 + S + R) / denom
+            if f <= 0:
+                continue
+            sigma *= f
+            chain_price = base / f     # 理论除权价，供同一停牌段后续事件使用
+        out[d] = sigma
+        prev_close = bars[d]
+        chain_price = None             # 已出现交易日，链条重置
+    return out
+
+
 def build_local_db(conn, args, pairs, events, log=print):
-    """逐股计算并写入 local_adj_factors 表；返回统计字典"""
+    """逐股计算并写入 local_adj_factors 表；返回统计字典
+
+    同时写入两套因子：aff_mul/aff_add（仿射，默认口径）与 adj_factor（比例因子）。
+    两者由同一份 gbbq 事件与同一份 .day 收盘序列算出，必然自洽可对照。
+    """
     started = time.time()
     tdx_root = Path(args.tdx_dir)
     ok = skipped = failed = inserted = 0
@@ -138,12 +205,17 @@ def build_local_db(conn, args, pairs, events, log=print):
             if not aff:
                 skipped += 1
                 continue
+            ratio = compute_ratio_series(bars, evs)
             ts_code = f"{code}.{market.upper()}"
-            rows = [(ts_code, d, round(m, 10), round(a, 8)) for d, (m, a) in aff.items()]
+            rows = [
+                (ts_code, d, round(m, 10), round(a, 8),
+                 round(ratio[d], 10) if d in ratio else None)
+                for d, (m, a) in aff.items()
+            ]
             conn.executemany(
                 "INSERT OR REPLACE INTO local_adj_factors "
-                "(ts_code, trade_date, aff_mul, aff_add, source) "
-                "VALUES (?,?,?,?,'gbbq')",
+                "(ts_code, trade_date, aff_mul, aff_add, adj_factor, source) "
+                "VALUES (?,?,?,?,?,'gbbq')",
                 rows,
             )
             conn.commit()

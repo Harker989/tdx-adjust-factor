@@ -1,11 +1,11 @@
 ---
 name: tdx-adjust-factor
-description: 为本地通达信(TDX) A股 .day 日线数据计算前复权(forward-adjusted)与后复权(backward-adjusted)价格。复权因子由本地 gbbq 权息文件自算，零外部依赖、可离线复现。采用仿射法（Q = mul×P + add），与通达信官方前复权逐日对齐。用于量化回测的跨除权日价格连续性、K线复权、技术指标计算；当用户提到复权、前复权、后复权、adj_factor、TDX 数据复权、除权缺口、分红送转价格跳空时触发本 Skill。
-version: 3.0.0
+description: 为本地通达信(TDX) A股 .day 日线数据计算前复权(forward-adjusted)与后复权(backward-adjusted)价格。复权因子由本地 gbbq 权息文件自算，零外部依赖、可离线复现。同时提供两套口径：仿射法（Q = mul×P + add，默认，与通达信官方前复权逐日对齐）与比例因子法（累计乘子，对齐 Tushare adj_factor 一类外部口径）。用于量化回测的跨除权日价格连续性、K线复权、技术指标计算；当用户提到复权、前复权、后复权、adj_factor、TDX 数据复权、除权缺口、分红送转价格跳空时触发本 Skill。
+version: 3.1.0
 display_name: 通达信复权因子
 display_name_en: TDX Adjust Factor
-description_zh: 为本地通达信 A 股 .day 日线计算前复权与后复权价格，复权因子由本地 gbbq 权息文件自算，零外网依赖、可离线复现，采用仿射法与通达信官方前复权逐日对齐。
-description_en: Compute forward- and backward-adjusted prices for local Tongdaxin (TDX) A-share daily bars. Factors are derived locally from the gbbq dividend/split file with no network dependency; an affine model matches official TDX forward-adjusted prices day by day.
+description_zh: 为本地通达信 A 股 .day 日线计算前复权与后复权价格，复权因子由本地 gbbq 权息文件自算，零外网依赖、可离线复现。双口径并存：仿射法（默认，与通达信官方前复权逐日对齐）与比例因子法（对齐 Tushare adj_factor 一类外部口径）。
+description_en: Compute forward- and backward-adjusted prices for local Tongdaxin (TDX) A-share daily bars. Factors are derived locally from the gbbq dividend/split file with no network dependency. Two models ship side by side: an affine model (default, matches official TDX forward-adjusted prices day by day) and a ratio model (comparable to external factor series such as Tushare adj_factor).
 author: Harker989
 agent_created: true
 ---
@@ -51,6 +51,13 @@ python scripts/tdx_adjust.py adjust --input <文件.day> --mode both --output-di
 
 **因子唯一来源：本地 `gbbq` 权息文件自算。** 无需联网、无需账号、无需任何第三方数据接口。一次性建库后可长期离线使用。
 
+**两套口径并存**，用 `--algo` 切换，默认 `affine`：
+
+| 口径 | 公式 | 因子列 | 定位 | 什么时候用 |
+|:--|:--|:--|:--|:--|
+| `affine`（默认） | `Q = (mul×P + add) × scale` | `aff_mul` / `aff_add` | 与通达信官方前复权逐日对齐 | 绝大多数场景：回测、K 线、指标、持仓估值 |
+| `ratio` | `Q = P × factor(d) / factor(b)` | `adj_factor` | 对齐 Tushare `adj_factor` 一类外部比例口径 | 需要与外部因子对账，或要一条无负价的纯乘性序列 |
+
 ## 触发场景
 
 - 通达信本地数据出现除权除息跳空，需还原价格连续性
@@ -58,8 +65,11 @@ python scripts/tdx_adjust.py adjust --input <文件.day> --mode both --output-di
 - 对比不同时期价格（跨分红送转）
 - 核查某只股票的复权因子覆盖是否完整
 - 建立 / 更新全市场复权因子库
+- 需要与外部复权因子（Tushare 等）逐值对账
 
-## 复权口径（仿射法，与通达信官方前复权逐日对齐）
+## 复权口径（双算法）
+
+### 仿射法（默认，与通达信官方前复权逐日对齐）
 
 ```
 Q = (aff_mul × P + aff_add) × scale
@@ -72,7 +82,24 @@ scale = P_b / (aff_mul_b × P_b + aff_add_b)     b = 基准日
 
 因子缺失日用 forward-fill（`<= d` 最近参数），绝不使用未来因子。
 
+### 比例因子法（`--algo ratio`）
+
+```
+f = P_prev × (1+S+R) / (P_prev − D + R×K)      单次除权倍数
+factor(d) = ∏ f_i                               累计乘子，首日归一 1.0
+qfq: Q = P × factor(d) / factor(行情末日)
+hfq: Q = P × factor(d) / factor(行情首日)
+```
+
+**能力与代价**：纯乘性、无截距，因此**早期不会出现负价**；但把固定金额派息 `D` 折成比例，等于假设「分红与股价成正比」，因子随历史价格水平漂移。100 只高分红股实测：**中位误差 1.79%、最坏 22.36%、仅 7/100 达标**（同批样本仿射法 100/100）。
+
+**保留它的用途**：①与 Tushare `adj_factor`、券商接口等比例口径逐值对账，差异可归因；②需要全历史无负价的纯乘性序列时；③`factor` 是单调递增单值，便于人工核对「上市以来累计复权倍数」。
+
+**两法不可混用**：算出的价位不同，同一份回测里切换口径等于换了一套价格序列。回测前先定口径并全程锁死。
+
 ## 因子算法（本地 gbbq）
+
+### 仿射参数递推
 
 ```
 倒序递推，锚定行情末日 mul=1, add=0；跨过除权日 e 时（k = 1+S+R）：
@@ -81,9 +108,22 @@ scale = P_b / (aff_mul_b × P_b + aff_add_b)     b = 基准日
   D = 派息/10, S = 送转/10, R = 配股/10, K = 配股价（每股）
 ```
 
+### 比例因子递推
+
+```
+正序递推，sigma 初值 1.0；在每个交易日先处理所有「事件日 <= 当日」的事件：
+  f = P_prev × (1+S+R) / (P_prev − D + R×K)
+  sigma *= f ；factor(当日) = sigma
+  P_prev = 上一交易日的不复权收盘（不是复权价）
+  同一停牌段内连续两次除权 → 第二个事件的 P_prev 用第一个事件的理论除权价 P_prev/f
+  分母 <= 0（累计分红超过股价）→ 跳过该次除权，保持因子不变，不产生负因子
+```
+
+### 两法共用规则
+
 - 只取 gbbq `category=1`（除权除息）；category=5/9 为股本变动记录，不参与因子计算
 - **未来事件剔除**：事件日 > 该股行情末日的除权记录一律不施加（否则会把尚未实施的除权平移到最新价，601336 曾因此偏差 2.46%）
-- 除权日停牌 → 倒序递推天然顺延至复牌前一根 bar
+- 除权日停牌 → 仿射倒序递推天然顺延至复牌前一根 bar；比例法用理论除权价传递
 - 逐日因子与除权事件对应关系见 `references/gbbq_format.md`
 
 ### 仿射法的固有边界：早期可能负价
@@ -136,39 +176,55 @@ python scripts/tdx_adjust.py check --report ./check_report.json
 ### Step 4 — 执行复权
 
 ```bash
+# 默认仿射口径
 python scripts/tdx_adjust.py adjust --input <文件.day> --mode both --output-dir ./out
 python scripts/tdx_adjust.py adjust --input <lday目录> --pattern "sh6*.day" --limit 10 --output-dir ./out
 
+# 比例口径（与 Tushare adj_factor 一类外部因子对账时）
+python scripts/tdx_adjust.py adjust --input <文件.day> --algo ratio --mode qfq --output-dir ./out_ratio
 ```
 
-`--precision 2` 提供两位小数口径；默认 4 位小数。
+`--precision 2` 提供两位小数口径；默认 4 位小数。输出文件名固定为 `<代码>.<algo>.<mode>.csv`（如 `sh600519.affine.qfq.csv`），两种口径不会互相覆盖。
 
 ### Step 5 — 一致性自检
 
 ```bash
 python scripts/tdx_adjust.py verify --input <文件.day>
+python scripts/tdx_adjust.py verify --input <文件.day> --algo ratio
 ```
 
-检查三项不变量：前复权末日≈原始末日、后复权首日≈原始首日、基准端因子归一，容差 0.005。
+检查三项不变量：前复权末日≈原始末日、后复权首日≈原始首日、基准端因子归一，容差 0.005。两种口径都适用。
 
 ## 命令参考
 
 | 子命令 | 用途 | 关键参数 |
 |:--|:--|:--|
-| `info` | 查看本地因子覆盖 | `--code`、`--tail N` |
-| `build-local` | **本地 gbbq 建因子库（主路径）** | `--codes` / `--codes-file` / `--tdx-dir`、`--gbbq` |
+| `info` | 查看本地因子覆盖（同时显示两套因子） | `--code`、`--tail N` |
+| `build-local` | **本地 gbbq 建因子库（主路径，一次写入两套口径）** | `--codes` / `--codes-file` / `--tdx-dir`、`--gbbq` |
 | `check` | 入库后完整性校验 | `--codes` / `--codes-file`、`--tdx-dir`、`--report` |
-| `adjust` | 单文件或目录复权 | `--mode qfq\|hfq\|both`、`--as-of`、`--base-date`、`--precision`、`--output` / `--output-dir`、`--output-format csv\|day`、`--pattern`、`--limit` |
-| `verify` | 复权结果一致性自检 | `--input`、`--precision` |
+| `adjust` | 单文件或目录复权 | `--algo affine\|ratio`、`--mode qfq\|hfq\|both`、`--as-of`、`--base-date`、`--precision`、`--output` / `--output-dir`、`--output-format csv\|day`、`--pattern`、`--limit` |
+| `verify` | 复权结果一致性自检 | `--input`、`--algo`、`--precision` |
 
-所有子命令支持 `--cache-db`。`--as-of` 指定前复权定点基准，`--base-date` 指定后复权基准，均接收 `YYYY-MM-DD`。
+所有子命令支持 `--cache-db`。`--as-of` 指定前复权定点基准，`--base-date` 指定后复权基准，均接收 `YYYY-MM-DD`。`--algo` 默认 `affine`，只在需要外部口径对账时显式传 `ratio`。
 
 ## 输出字段
 
-CSV 列：`date, open, high, low, close, volume, amount, status, aff_mul, aff_add, aff_scale, raw_open, raw_high, raw_low, raw_close`
+CSV 列：`date, open, high, low, close, volume, amount, status, algo, aff_mul, aff_add, aff_scale, adj_factor, ratio_scale, raw_open, raw_high, raw_low, raw_close`
 
-- `status=OK`：有效复权
-- `status=NO_FACTOR`：无因子，输出等同原始价，**不得当作复权结果使用**
+| 列 | 含义 |
+|:--|:--|
+| `algo` | 本次使用的口径：`affine` / `ratio` |
+| `aff_mul` / `aff_add` | 当日的仿射参数（无论用哪种口径都填，便于审计） |
+| `aff_scale` | 仿射口径下实际乘的整体缩放比；`ratio` 口径时为空 |
+| `adj_factor` | 当日的累计比例因子（首日归一 1.0）；旧库未重建时为空 |
+| `ratio_scale` | 比例口径下实际乘的 `factor_d / factor_b`；`affine` 口径时为空 |
+| `raw_*` | 原始未复权价 |
+
+`status` 取值：
+
+- `OK`：有效复权
+- `NO_FACTOR`：仿射口径无因子，输出等同原始价，**不得当作复权结果使用**
+- `NO_RATIO`：比例口径无因子（库由不含比例列的旧版本建立），**需先重跑 `build-local`**
 
 输出默认落在当前工作目录，不写回 TDX 数据源目录；`--output-format day` 会生成 TDX 兼容的 32 字节记录（价格按 `round(price×100)` 写回，低价股可能取整为 0，此时脚本会告警）。
 
@@ -182,13 +238,16 @@ CSV 列：`date, open, high, low, close, volume, amount, status, aff_mul, aff_ad
 6. 报告结论时标注因子覆盖日期范围与来源，禁止在无因子或稀疏因子上给出复权后收益结论。
 7. gbbq 由通达信客户端更新；长期不登录客户端会导致权息事件滞后，复权前检查 gbbq 文件日期。
 8. 仿射法在早期高分红股上可能出现**负复权价**（与通达信官方一致）；脚本逐条告警，回测应从首个正价日起算。
+9. **口径一次定死**：`--algo` 默认 `affine`。一旦选定就全程锁定，不得在同一份回测/对比中混用两种口径——两法价位不同，混用等于换了价格序列。
+10. 用 `--algo ratio` 时先确认库里 `adj_factor` 列有值（`info` 会显示「双口径完整」或告警条数）；沿用旧库直接算会得到 `status=NO_RATIO` 的原始价。
 
 ## 已知陷阱
 
 - **amount 字段类型**：TDX `.day` 的 amount 是 float32（元），不是 uint32；按整数读取会得到无意义数值。本工具已修正，volume 单位仍为股。
 - **基准锚点错配**：若锚定因子表首日而行情首日更晚，后复权首日价会被放大。本工具已锚定行情端。
-- **停牌期漏算**：gbbq 除权日常落在停牌区间；若只在「交易日 == 事件日」处理会漏掉事件。本工具已实现顺延。
+- **停牌期漏算**：gbbq 除权日常落在停牌区间；若只在「交易日 == 事件日」处理会漏掉事件。本工具已实现顺延（比例法用理论除权价传递，不是停牌前收盘价）。
 - **写回 `.day` 精度**：价格乘 100 取整会丢失小数，深度前复权的低价股可能归零，脚本会告警；需保真时用 CSV。
+- **拿比例法当默认**：比例法数字更"好看"（无负价、因子单调），但它在高分红股上偏离官方价。默认必须是 `affine`，除非明确要对账外部口径。
 
 ## References
 
