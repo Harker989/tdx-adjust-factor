@@ -10,7 +10,7 @@ adjust / info / verify / check 仅依赖标准库；build-local 需要 pytdx。
   【affine · 默认】Q = (aff_mul × P + aff_add) × scale
         scale = P_b / (aff_mul_b × P_b + aff_add_b)，与通达信官方前复权逐日对齐
   【ratio · 备选】Q = P × factor_d / factor_b
-        factor 为累计比例乘子（首日归一 1.0），口径等同 Tushare adj_factor 一类外部因子
+        factor 为累计比例乘子（首日归一 1.0），口径等同外部 adj_factor 累计乘子
   base_qfq 默认 = 行情末日，base_hfq 默认 = 行情首日
   volume / amount 不复权（与通达信官方一致）
 

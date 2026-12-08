@@ -1,11 +1,11 @@
 ---
 name: tdx-adjust-factor
-description: 为本地通达信(TDX) A股 .day 日线数据计算前复权(forward-adjusted)与后复权(backward-adjusted)价格。复权因子由本地 gbbq 权息文件自算，零外部依赖、可离线复现。同时提供两套口径：仿射法（Q = mul×P + add，默认，与通达信官方前复权逐日对齐）与比例因子法（累计乘子，对齐 Tushare adj_factor 一类外部口径）。用于量化回测的跨除权日价格连续性、K线复权、技术指标计算；当用户提到复权、前复权、后复权、adj_factor、TDX 数据复权、除权缺口、分红送转价格跳空时触发本 Skill。
+description: 为本地通达信(TDX) A股 .day 日线数据计算前复权(forward-adjusted)与后复权(backward-adjusted)价格。复权因子由本地 gbbq 权息文件自算，零外部依赖、可离线复现。同时提供两套口径：仿射法（Q = mul×P + add，默认，与通达信官方前复权逐日对齐）与比例因子法（累计乘子，对齐外部 adj_factor 累计乘子口径）。用于量化回测的跨除权日价格连续性、K线复权、技术指标计算；当用户提到复权、前复权、后复权、adj_factor、TDX 数据复权、除权缺口、分红送转价格跳空时触发本 Skill。
 version: 3.1.0
 display_name: 通达信复权因子
 display_name_en: TDX Adjust Factor
-description_zh: 为本地通达信 A 股 .day 日线计算前复权与后复权价格，复权因子由本地 gbbq 权息文件自算，零外网依赖、可离线复现。双口径并存：仿射法（默认，与通达信官方前复权逐日对齐）与比例因子法（对齐 Tushare adj_factor 一类外部口径）。
-description_en: Compute forward- and backward-adjusted prices for local Tongdaxin (TDX) A-share daily bars. Factors are derived locally from the gbbq dividend/split file with no network dependency. Two models ship side by side: an affine model (default, matches official TDX forward-adjusted prices day by day) and a ratio model (comparable to external factor series such as Tushare adj_factor).
+description_zh: 为本地通达信 A 股 .day 日线计算前复权与后复权价格，复权因子由本地 gbbq 权息文件自算，零外网依赖、可离线复现。双口径并存：仿射法（默认，与通达信官方前复权逐日对齐）与比例因子法（对齐外部 adj_factor 累计乘子口径）。
+description_en: Compute forward- and backward-adjusted prices for local Tongdaxin (TDX) A-share daily bars. Factors are derived locally from the gbbq dividend/split file with no network dependency. Two models ship side by side: an affine model (default, matches official TDX forward-adjusted prices day by day) and a ratio model (comparable to external cumulative-ratio factor series (adj_factor)).
 author: Harker989
 agent_created: true
 ---
@@ -56,7 +56,7 @@ python scripts/tdx_adjust.py adjust --input <文件.day> --mode both --output-di
 | 口径 | 公式 | 因子列 | 定位 | 什么时候用 |
 |:--|:--|:--|:--|:--|
 | `affine`（默认） | `Q = (mul×P + add) × scale` | `aff_mul` / `aff_add` | 与通达信官方前复权逐日对齐 | 绝大多数场景：回测、K 线、指标、持仓估值 |
-| `ratio` | `Q = P × factor(d) / factor(b)` | `adj_factor` | 对齐 Tushare `adj_factor` 一类外部比例口径 | 需要与外部因子对账，或要一条无负价的纯乘性序列 |
+| `ratio` | `Q = P × factor(d) / factor(b)` | `adj_factor` | 对齐外部 `adj_factor` 累计乘子口径 | 需要与外部因子对账，或要一条无负价的纯乘性序列 |
 
 ## 触发场景
 
@@ -65,7 +65,7 @@ python scripts/tdx_adjust.py adjust --input <文件.day> --mode both --output-di
 - 对比不同时期价格（跨分红送转）
 - 核查某只股票的复权因子覆盖是否完整
 - 建立 / 更新全市场复权因子库
-- 需要与外部复权因子（Tushare 等）逐值对账
+- 需要与外部复权因子（第三方 `adj_factor` 序列）逐值对账
 
 ## 复权口径（双算法）
 
@@ -93,7 +93,7 @@ hfq: Q = P × factor(d) / factor(行情首日)
 
 **能力与代价**：纯乘性、无截距，因此**早期不会出现负价**；但把固定金额派息 `D` 折成比例，等于假设「分红与股价成正比」，因子随历史价格水平漂移。100 只高分红股实测：**中位误差 1.79%、最坏 22.36%、仅 7/100 达标**（同批样本仿射法 100/100）。
 
-**保留它的用途**：①与 Tushare `adj_factor`、券商接口等比例口径逐值对账，差异可归因；②需要全历史无负价的纯乘性序列时；③`factor` 是单调递增单值，便于人工核对「上市以来累计复权倍数」。
+**保留它的用途**：①与第三方 `adj_factor` 序列、券商接口等比例口径逐值对账，差异可归因；②需要全历史无负价的纯乘性序列时；③`factor` 是单调递增单值，便于人工核对「上市以来累计复权倍数」。
 
 **两法不可混用**：算出的价位不同，同一份回测里切换口径等于换了一套价格序列。回测前先定口径并全程锁死。
 
@@ -180,7 +180,7 @@ python scripts/tdx_adjust.py check --report ./check_report.json
 python scripts/tdx_adjust.py adjust --input <文件.day> --mode both --output-dir ./out
 python scripts/tdx_adjust.py adjust --input <lday目录> --pattern "sh6*.day" --limit 10 --output-dir ./out
 
-# 比例口径（与 Tushare adj_factor 一类外部因子对账时）
+# 比例口径（与外部 adj_factor 序列对账时）
 python scripts/tdx_adjust.py adjust --input <文件.day> --algo ratio --mode qfq --output-dir ./out_ratio
 ```
 
