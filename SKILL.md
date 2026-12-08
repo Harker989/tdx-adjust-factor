@@ -1,16 +1,32 @@
 ---
 name: tdx-adjust-factor
-description: 为本地通达信(TDX) A股 .day 日线数据计算前复权(forward-adjusted)与后复权(backward-adjusted)价格。复权因子由本地 gbbq 权息文件自算，零外部依赖、可离线复现。同时提供两套口径：仿射法（Q = mul×P + add，默认，与通达信官方前复权逐日对齐）与比例因子法（累计乘子，对齐外部 adj_factor 累计乘子口径）。用于量化回测的跨除权日价格连续性、K线复权、技术指标计算；当用户提到复权、前复权、后复权、adj_factor、TDX 数据复权、除权缺口、分红送转价格跳空时触发本 Skill。
-version: 3.1.0
+description: 为本地通达信(TDX) A股 .day 日线数据计算前复权(forward-adjusted)与后复权(backward-adjusted)价格。复权因子由本地 gbbq 权息文件自算，零外部依赖、可离线复现。两套口径算法不同、用途不同：比例因子法（累计乘子，涨跌幅真实，回测/止损/收益统计用）与仿射法（Q = mul×P + add，价位对齐通达信官方显示，但涨跌幅被常数平移放大）。回测收益与止损一律用比例法 + 前复权；后复权只能用比例法。用于量化回测的跨除权日价格连续性、K线复权、技术指标计算；当用户提到复权、前复权、后复权、adj_factor、TDX 数据复权、除权缺口、分红送转价格跳空时触发本 Skill。
+version: 3.2.0
 display_name: 通达信复权因子
 display_name_en: TDX Adjust Factor
-description_zh: 为本地通达信 A 股 .day 日线计算前复权与后复权价格，复权因子由本地 gbbq 权息文件自算，零外网依赖、可离线复现。双口径并存：仿射法（默认，与通达信官方前复权逐日对齐）与比例因子法（对齐外部 adj_factor 累计乘子口径）。
-description_en: Compute forward- and backward-adjusted prices for local Tongdaxin (TDX) A-share daily bars. Factors are derived locally from the gbbq dividend/split file with no network dependency. Two models ship side by side: an affine model (default, matches official TDX forward-adjusted prices day by day) and a ratio model (comparable to external cumulative-ratio factor series (adj_factor)).
+description_zh: 为本地通达信 A 股 .day 日线计算前复权与后复权价格，复权因子由本地 gbbq 权息文件自算，零外网依赖、可离线复现。双口径算法不同、用途不同：比例因子法（涨跌幅真实，回测/止损/收益统计用）与仿射法（价位对齐通达信官方显示，涨跌幅失真）。回测收益与止损一律用比例法。
+description_en: Compute forward- and backward-adjusted prices for local Tongdaxin (TDX) A-share daily bars. Factors are derived locally from the gbbq dividend/split file with no network dependency. Two models with different purposes: the ratio model (returns and stop-loss math are faithful to real price moves; use it for backtests and performance) and the affine model (matches official TDX price levels but distorts percentage changes). Use ratio + forward adjustment for returns and stop-loss; backward adjustment requires ratio.
 author: Harker989
 agent_created: true
 ---
 
 # TDX A股复权因子工具
+
+> **算法与基准是两个独立维度：算法决定「数字真不真」，基准决定「从哪一天起算」。**
+> **回测收益、止损、跟踪止盈、绩效统计 → 一律用比例法（`--algo ratio`），基准取前复权；**
+> **只有需要价位对齐通达信官方显示时才用仿射法（`--algo affine`，默认）；后复权只能用比例法。**
+>
+> 理由（实测，601336 全历史 3,605 天）：
+>
+> | | 不复权 | 仿射法 | 比例法 |
+> |:--|--:|--:|--:|
+> | 跌破 −10% 次数 | 5 | **38**（放大 7.6 倍，止损被误触发） | **5** |
+> | 单日最大跌 | −10.01% | −23.71% | −10.01% |
+> | 日波动率 std | 2.47% | 3.85% | **2.46%** |
+>
+> 算法差异源于公式本身：仿射 `Q = (mul×P + add) × scale` 中 `add` 承载现金分红的**固定金额截距**，常数平移改变比值分母，涨跌幅被系统性放大；比例 `Q = P × factor(d) / factor(b)` 纯乘性无截距，复权涨跌幅 ≈ 不复权涨跌幅。
+> 基准差异只是**等比缩放**：同算法下前复权与后复权的总收益完全相同（仿射 328.2% / 328.2%，比例 171.1% / 171.1%），因为 `factor(基准)` 是公因子直接约掉。
+> 后复权禁用仿射：`scale = P首/Q首`，而首日 `Q` 可能为负（茅台首日 `Q = −302.83` → `scale = −0.1608`），整条序列符号翻转。
 
 ## 使用前置条件（使用前先确认）
 
@@ -51,12 +67,12 @@ python scripts/tdx_adjust.py adjust --input <文件.day> --mode both --output-di
 
 **因子唯一来源：本地 `gbbq` 权息文件自算。** 无需联网、无需账号、无需任何第三方数据接口。一次性建库后可长期离线使用。
 
-**两套口径并存**，用 `--algo` 切换，默认 `affine`：
+**两套口径并存**，用 `--algo` 切换，默认 `affine`（仅为兼容旧调用；**回测与止损请显式传 `--algo ratio`**）：
 
-| 口径 | 公式 | 因子列 | 定位 | 什么时候用 |
-|:--|:--|:--|:--|:--|
-| `affine`（默认） | `Q = (mul×P + add) × scale` | `aff_mul` / `aff_add` | 与通达信官方前复权逐日对齐 | 绝大多数场景：回测、K 线、指标、持仓估值 |
-| `ratio` | `Q = P × factor(d) / factor(b)` | `adj_factor` | 对齐外部 `adj_factor` 累计乘子口径 | 需要与外部因子对账，或要一条无负价的纯乘性序列 |
+| 口径 | 公式 | 因子列 | 涨跌幅真实性 | 负价 | 什么时候用 |
+|:--|:--|:--|:--|:--|:--|
+| `affine`（默认） | `Q = (mul×P + add) × scale` | `aff_mul` / `aff_add` | **失真**（常数平移放大，−10% 显示 −24%） | 早期可能出现 | 价位对齐通达信官方、看 K 线、人工核对 |
+| `ratio` | `Q = P × factor(d) / factor(b)` | `adj_factor` | **真实**（≈ 不复权涨跌幅） | 永不出现 | **回测、止损、跟踪止盈、绩效统计**、与外部因子对账 |
 
 ## 触发场景
 
@@ -66,6 +82,7 @@ python scripts/tdx_adjust.py adjust --input <文件.day> --mode both --output-di
 - 核查某只股票的复权因子覆盖是否完整
 - 建立 / 更新全市场复权因子库
 - 需要与外部复权因子（第三方 `adj_factor` 序列）逐值对账
+- 持仓跨除权日，需判断止损是否触发
 
 ## 复权口径（双算法）
 
@@ -78,11 +95,13 @@ scale = P_b / (aff_mul_b × P_b + aff_add_b)     b = 基准日
 
 `b` 默认：前复权 = 行情末日，后复权 = 行情首日。锚定**行情端**而非因子表端，保证前复权末日、后复权首日与原始价一致。
 
-**为什么用仿射**：现金分红是**固定金额**，除权关系 `P_after = (P_before − D + R·K)/(1+S+R)` 本身就是带截距的一次函数。仿射法的 `mul`/`add` 两项恰好对应真实公式的两项，可精确还原。100 只高分红股逐日对标通达信官方前复权实测：**中位误差 0.000004%、最坏 0.094%、100/100 达标**。
+**为什么用它对齐官方**：现金分红是**固定金额**，除权关系 `P_after = (P_before − D + R·K)/(1+S+R)` 本身就是带截距的一次函数。仿射法的 `mul`/`add` 两项恰好对应真实公式的两项，可精确还原价位。100 只高分红股逐日对标通达信官方前复权实测：**中位误差 0.000004%、最坏 0.094%、100/100 达标**。
+
+**为什么它不能用于收益计算**：`add` 是常数，平移改变比值分母。实测 601336 跌破 −10% 触发 38 次（真实 5 次）、单日最大跌显示 −23.71%（真实 −10.01%）、日波动 3.85%（真实 2.47%）。`add` 越负扭曲越大。
 
 因子缺失日用 forward-fill（`<= d` 最近参数），绝不使用未来因子。
 
-### 比例因子法（`--algo ratio`）
+### 比例因子法（`--algo ratio`，收益口径首选）
 
 ```
 f = P_prev × (1+S+R) / (P_prev − D + R×K)      单次除权倍数
@@ -91,11 +110,32 @@ qfq: Q = P × factor(d) / factor(行情末日)
 hfq: Q = P × factor(d) / factor(行情首日)
 ```
 
-**能力与代价**：纯乘性、无截距，因此**早期不会出现负价**；但把固定金额派息 `D` 折成比例，等于假设「分红与股价成正比」，因子随历史价格水平漂移。100 只高分红股实测：**中位误差 1.79%、最坏 22.36%、仅 7/100 达标**（同批样本仿射法 100/100）。
+**能力**：纯乘性、无截距，因此 ①**早期不会出现负价**；②**复权后涨跌幅 ≈ 不复权涨跌幅**（实测 std 2.46% vs 2.47%、最大跌 −10.01% vs −10.01%），止损阈值保持原义；③**任意基准下收益率相同**（`factor(基准)` 是公因子，直接约掉）。
 
-**保留它的用途**：①与第三方 `adj_factor` 序列、券商接口等比例口径逐值对账，差异可归因；②需要全历史无负价的纯乘性序列时；③`factor` 是单调递增单值，便于人工核对「上市以来累计复权倍数」。
+**代价**：把固定金额派息 `D` 折成比例，等于假设「分红与股价成正比」，因子随历史价格水平漂移，**绝对价位偏离官方**。100 只高分红股实测：中位误差 1.79%、最坏 22.36%、仅 7/100 达标（同批样本仿射法 100/100）。
 
-**两法不可混用**：算出的价位不同，同一份回测里切换口径等于换了一套价格序列。回测前先定口径并全程锁死。
+**结论**：**要收益用比例，要价位用仿射**。两者算出的数字不同，同一份回测里切换口径等于换了一套结论——回测前先定口径并全程锁死。
+
+### 基准怎么选（前复权 / 后复权）
+
+基准只影响「哪一天价格 = 原始价」，是**等比缩放，不改变任何收益率判断**。实测四组合（601336）：
+
+| 组合 | 首日 Q | 末日 Q | 总收益 |
+|:--|--:|--:|--:|
+| 仿射 + 前复权 | 12.19 | 52.19 | +328.2% |
+| 仿射 + 后复权 | 26.44 | 113.20 | +328.2% |
+| 比例 + 前复权 | 19.25 | 52.19 | +171.1% |
+| 比例 + 后复权 | 26.44 | 71.69 | +171.1% |
+
+同算法下两个基准的收益差 **0.0pp**。所以：
+
+| 场景 | 基准 |
+|:--|:--|
+| 持仓管理、止损判断（要与盘面价对照） | **前复权**（末日 = 原始价，浮盈直接对应实际下单价） |
+| 算绝对累计收益、长周期净值 | 后复权 |
+| **建仓日定点复权（最严谨）** | 用 `--as-of <建仓日>`（前复权）或 `--base-date <建仓日>`（后复权）——买入日复权价 = 实际成交价，成本价可直接入模型 |
+
+**后复权禁用仿射**：`scale = P首/Q首`，而首日 `Q` 可能为负（茅台首日 `Q = −302.83` → `scale = −0.1608`），整条序列符号翻转（600519 后复权 5,098 条中 2,526 条 ≤0）。
 
 ## 因子算法（本地 gbbq）
 
@@ -205,7 +245,7 @@ python scripts/tdx_adjust.py verify --input <文件.day> --algo ratio
 | `adjust` | 单文件或目录复权 | `--algo affine\|ratio`、`--mode qfq\|hfq\|both`、`--as-of`、`--base-date`、`--precision`、`--output` / `--output-dir`、`--output-format csv\|day`、`--pattern`、`--limit` |
 | `verify` | 复权结果一致性自检 | `--input`、`--algo`、`--precision` |
 
-所有子命令支持 `--cache-db`。`--as-of` 指定前复权定点基准，`--base-date` 指定后复权基准，均接收 `YYYY-MM-DD`。`--algo` 默认 `affine`，只在需要外部口径对账时显式传 `ratio`。
+所有子命令支持 `--cache-db`。`--as-of` 指定前复权定点基准，`--base-date` 指定后复权基准，均接收 `YYYY-MM-DD`。`--algo` 默认 `affine`（兼容旧调用），但**收益/止损类任务必须显式传 `ratio`**。
 
 ## 输出字段
 
@@ -238,8 +278,9 @@ CSV 列：`date, open, high, low, close, volume, amount, status, algo, aff_mul, 
 6. 报告结论时标注因子覆盖日期范围与来源，禁止在无因子或稀疏因子上给出复权后收益结论。
 7. gbbq 由通达信客户端更新；长期不登录客户端会导致权息事件滞后，复权前检查 gbbq 文件日期。
 8. 仿射法在早期高分红股上可能出现**负复权价**（与通达信官方一致）；脚本逐条告警，回测应从首个正价日起算。
-9. **口径一次定死**：`--algo` 默认 `affine`。一旦选定就全程锁定，不得在同一份回测/对比中混用两种口径——两法价位不同，混用等于换了价格序列。
+9. **口径一次定死**：一旦选定就全程锁定，不得在同一份回测/对比中混用两种口径——两法价位与涨跌幅都不同，混用等于换了价格序列与止损阈值。
 10. 用 `--algo ratio` 时先确认库里 `adj_factor` 列有值（`info` 会显示「双口径完整」或告警条数）；沿用旧库直接算会得到 `status=NO_RATIO` 的原始价。
+11. **止损/跟踪止盈必须在比例口径上算**。仿射口径会把真实 −10% 显示成 −24%（601336 实测触发 38 次 vs 真实 5 次），阈值失去原义。若引擎的选股/买入用不复权价，卖出判断用比例法前复权价，则除权日外两者几乎逐日一致，止损语义自然对齐。
 
 ## 已知陷阱
 
@@ -247,7 +288,7 @@ CSV 列：`date, open, high, low, close, volume, amount, status, algo, aff_mul, 
 - **基准锚点错配**：若锚定因子表首日而行情首日更晚，后复权首日价会被放大。本工具已锚定行情端。
 - **停牌期漏算**：gbbq 除权日常落在停牌区间；若只在「交易日 == 事件日」处理会漏掉事件。本工具已实现顺延（比例法用理论除权价传递，不是停牌前收盘价）。
 - **写回 `.day` 精度**：价格乘 100 取整会丢失小数，深度前复权的低价股可能归零，脚本会告警；需保真时用 CSV。
-- **拿比例法当默认**：比例法数字更"好看"（无负价、因子单调），但它在高分红股上偏离官方价。默认必须是 `affine`，除非明确要对账外部口径。
+- **拿仿射法算回测收益**：仿射法价位对齐官方看着"正规"，但常数平移放大了涨跌幅，止损与涨幅阈值全部失真。**收益与止损一律比例法**，仿射只用于对价位。
 
 ## References
 
